@@ -913,3 +913,39 @@ def test_datetime_sample_then_numpy_nat_writes_null(type_name):
     dest = bytearray(b"prefix")
     ch_type.write_column(with_nat, dest, ctx)
     assert dest == expected
+
+
+@pytest.mark.parametrize(
+    "plain_type, nullable_type, value",
+    [
+        ("Int32", "Nullable(Int32)", ""),
+        ("Int32", "Nullable(Int32)", b""),
+        ("Int32", "Nullable(Int32)", []),
+        ("Int128", "Nullable(Int128)", ""),
+        ("Decimal(18, 4)", "Nullable(Decimal(18, 4))", ""),
+        ("Decimal128(4)", "Nullable(Decimal128(4))", ""),
+        ("DateTime", "Nullable(DateTime)", ""),
+        ("DateTime64(3)", "Nullable(DateTime64(3))", ""),
+        ("Array(Int32)", "Array(Nullable(Int32))", [""]),
+    ],
+)
+def test_nullable_falsy_value_raises_like_non_nullable(plain_type, nullable_type, value):
+    plain = get_from_name(plain_type)
+    try:
+        plain.write_column([value], bytearray(), InsertContext("table", ["value"], [plain]))
+    except Exception as exc:
+        expected = type(exc)
+    else:
+        pytest.fail(f"{plain_type} accepted {value!r}")
+    nullable = get_from_name(nullable_type)
+    with pytest.raises(expected):
+        nullable.write_column([value], bytearray(), InsertContext("table", ["value"], [nullable]))
+
+
+@pytest.mark.parametrize("type_name", ["Int32", "Int128", "Decimal(18, 4)", "Decimal128(4)", "DateTime", "DateTime64(3)"])
+def test_nullable_none_writes_null(type_name):
+    ch_type = get_from_name(f"Nullable({type_name})")
+    dest = bytearray()
+    ch_type.write_column([None], dest, InsertContext("table", ["value"], [ch_type]))
+    assert dest[0] == 1
+    assert set(dest[1:]) == {0}

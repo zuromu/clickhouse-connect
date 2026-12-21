@@ -227,6 +227,11 @@ def _is_retryable_async_remote_close(error: aiohttp.ClientConnectionError) -> bo
     return isinstance(error.__context__, _REMOTE_CLOSE_ERRORS)
 
 
+def _is_ssl_connector_error(exc: BaseException) -> bool:
+    # ClientConnectorCertificateError is not a subclass of ClientConnectorSSLError.
+    return isinstance(exc, (aiohttp.ClientConnectorSSLError, aiohttp.ClientConnectorCertificateError))
+
+
 class _TCPConnector(aiohttp.TCPConnector):
     """Apply the connection deadline after acquiring a pool slot."""
 
@@ -235,6 +240,66 @@ class _TCPConnector(aiohttp.TCPConnector):
         # Include DNS, TLS, and proxy negotiation in the connection budget.
         async with ceil_timeout(timeout.sock_connect, ceil_threshold=timeout.ceil_threshold):
             return await super()._create_connection(req, traces, timeout)
+
+    async def _create_direct_connection(self, req, traces, timeout, *, client_error=aiohttp.ClientConnectorError):
+        """Keep a TLS error when a later address fails to connect."""
+        import aiohappyeyeballs  # type: ignore[import-not-found]
+
+        sslcontext = self._get_ssl_context(req)
+        fingerprint = self._get_fingerprint(req)
+
+        host = req.url.raw_host
+        assert host is not None
+        if host.endswith(".."):
+            host = host.rstrip(".") + "."
+        port = req.port
+        assert port is not None
+        try:
+            hosts = await self._resolve_host(host, port, traces=traces)
+        except OSError as exc:
+            if exc.errno is None and isinstance(exc, asyncio.TimeoutError):
+                raise
+            raise aiohttp.ClientConnectorDNSError(req.connection_key, exc) from exc
+
+        last_exc: Exception | None = None
+        addr_infos = self._convert_hosts_to_addr_infos(hosts)
+        while addr_infos:
+            server_hostname = (req.server_hostname or host).rstrip(".") if sslcontext else None
+
+            try:
+                transp, proto = await self._wrap_create_connection(
+                    self._factory,
+                    timeout=timeout,
+                    ssl=sslcontext,
+                    addr_infos=addr_infos,
+                    server_hostname=server_hostname,
+                    req=req,
+                    client_error=client_error,
+                )
+            except (aiohttp.ClientConnectorError, asyncio.TimeoutError) as exc:
+                if last_exc is None or not (_is_ssl_connector_error(last_exc) and not _is_ssl_connector_error(exc)):
+                    last_exc = exc
+                aiohappyeyeballs.pop_addr_infos_interleave(addr_infos, self._interleave)
+                continue
+
+            if req.is_ssl() and fingerprint:
+                try:
+                    fingerprint.check(transp)
+                except aiohttp.ServerFingerprintMismatch as exc:
+                    transp.close()
+                    if not self._cleanup_closed_disabled:
+                        self._cleanup_closed_transports.append(transp)
+                    if last_exc is None or not (_is_ssl_connector_error(last_exc) and not _is_ssl_connector_error(exc)):
+                        last_exc = exc
+                    sock = transp.get_extra_info("socket")
+                    bad_peer = sock.getpeername()
+                    aiohappyeyeballs.remove_addr_infos(addr_infos, bad_peer)
+                    continue
+
+            return transp, proto
+        else:
+            assert last_exc is not None
+            raise last_exc
 
 
 class HttpAsyncBackend:

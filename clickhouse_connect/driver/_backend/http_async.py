@@ -33,6 +33,7 @@ from clickhouse_connect.driver._backend.httpcommon import (
     build_http_error,
     columns_only_meta,
     decompress_response,
+    drop_content_type,
     ex_header,
     ex_tag_header,
     plan_command_request,
@@ -686,6 +687,9 @@ class HttpAsyncBackend:
         req_headers = dict_copy(self.headers, headers)
         if self.server_host_name:
             req_headers["Host"] = self.server_host_name
+        if files:
+            # The multipart Content-Type carries the boundary, so a caller value cannot be right.
+            drop_content_type(req_headers)
         query_session = final_params.get("session_id")
         attempts = 0
         auth_retried = False

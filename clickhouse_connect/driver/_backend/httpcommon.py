@@ -543,3 +543,14 @@ def add_integration_tag(headers: dict[str, str], reported_libs: set[str], name: 
     except Exception as e:
         logger.debug("Problem adding '%s' to User-Agent: %s", name, e)
         return None
+
+
+def drop_content_type(headers: dict[str, Any]) -> None:
+    """Drop a caller Content-Type before a multipart body is sent.
+
+    A multipart Content-Type carries the boundary generated for each request,
+    so no caller value can be correct. The transport sets its own once the
+    header is gone. The match is case-insensitive because header names are.
+    """
+    for name in [name for name in headers if name.lower() == "content-type"]:
+        del headers[name]

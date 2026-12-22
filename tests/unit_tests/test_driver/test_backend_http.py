@@ -1001,6 +1001,54 @@ async def test_async_large_multipart_upload_streams_and_retries(monkeypatch, dat
         ]
 
 
+@pytest.mark.parametrize("header_name", ["Content-Type", "content-type"])
+def test_sync_multipart_drops_caller_content_type(header_name):
+    pool = Mock()
+    pool.request.return_value = SimpleNamespace(status=200, headers={"X-ClickHouse-Summary": "{}"}, close=Mock(), release_conn=Mock())
+    backend = make_sync_backend(pool_manager=pool)
+
+    backend.request(b"", {}, {header_name: "text/plain"}, fields={"query": "SELECT 13"})
+
+    kwargs = pool.request.call_args.kwargs
+    assert kwargs["fields"] == {"query": "SELECT 13"}
+    assert not [name for name in kwargs["headers"] if name.lower() == "content-type"]
+
+
+def test_sync_body_keeps_caller_content_type():
+    pool = Mock()
+    pool.request.return_value = SimpleNamespace(status=200, headers={"X-ClickHouse-Summary": "{}"}, close=Mock(), release_conn=Mock())
+    backend = make_sync_backend(pool_manager=pool)
+
+    backend.request(b"SELECT 13", {}, {"Content-Type": "text/plain"})
+
+    kwargs = pool.request.call_args.kwargs
+    assert kwargs["body"] == b"SELECT 13"
+    assert kwargs["headers"]["Content-Type"] == "text/plain"
+
+
+@pytest.mark.asyncio
+async def test_async_multipart_drops_caller_content_type(monkeypatch):
+    sent_content_types = []
+
+    async def send(**kwargs):
+        kwargs["url"] = URL(kwargs["url"])
+        request = aiohttp.ClientRequest(**kwargs)
+        writer = SimpleNamespace(write=AsyncMock())
+        await request.body.write(writer)
+        sent_content_types.append(request.headers["Content-Type"])
+        return SimpleNamespace(status=200, headers={})
+
+    backend = make_async_backend()
+    backend.session = SimpleNamespace(closed=False, request=send)
+    monkeypatch.setattr(common, "get_setting", lambda name: None)
+
+    response = await backend.request(None, {}, {"Content-Type": "text/plain"}, files={"query": (None, "SELECT 13")})
+    release_lease(response)
+
+    assert len(sent_content_types) == 1
+    assert sent_content_types[0].startswith("multipart/form-data; boundary=")
+
+
 class TestAsyncSessionLoop:
     @staticmethod
     def _session():
